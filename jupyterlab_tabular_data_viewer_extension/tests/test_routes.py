@@ -4785,3 +4785,194 @@ def test_requests_for_one_uncached_table_read_the_file_once(tmp_path, monkeypatc
 
     assert len(reads) == 1, "two requests each read the whole file"
     assert len(tables) == 2 and tables[0] is tables[1]
+
+
+def _limit_file(directory, kind, rows):
+    """A two-column file of `rows` rows, header not counted."""
+    import sqlite3
+
+    import openpyxl
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    directory.mkdir(exist_ok=True)
+    path = directory / f"limit.{kind}"
+    path.unlink(missing_ok=True)
+    values = [(i, i * 2) for i in range(rows)]
+    if kind == "parquet":
+        # Not nullable, so a row is exactly 16 bytes with no null bitmap
+        schema = pa.schema([pa.field(name, pa.int64(), False) for name in "ab"])
+        pq.write_table(pa.table(list(zip(*values)), schema=schema), path)
+    elif kind == "sqlite":
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE t (a INTEGER, b INTEGER)")
+            conn.executemany("INSERT INTO t VALUES (?, ?)", values)
+        conn.close()
+    else:
+        book = openpyxl.Workbook()
+        for row in [("a", "b"), *values]:
+            book.active.append(row)
+        book.save(path)
+    return f"data/{path.name}"
+
+
+@pytest.mark.parametrize(
+    "kind,name,at_limit",
+    [
+        ("parquet", "MAX_PARQUET_BYTES", 100 * 16),
+        ("sqlite", "MAX_SQLITE_CELLS", 100 * 2),
+        ("xlsx", "MAX_XLSX_CELLS", 101 * 2),
+    ],
+)
+async def test_table_past_the_limit_is_refused(
+    jp_fetch, jp_root_dir, monkeypatch, kind, name, at_limit
+):
+    """A table at the limit opens; one row more is a 400 that says why."""
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    monkeypatch.setattr(readers, name, at_limit)
+
+    async def fetch(endpoint, path):
+        return await jp_fetch(
+            "jupyterlab-tabular-data-viewer-extension",
+            endpoint,
+            method="POST",
+            body=json.dumps({"path": path, "offset": 0, "limit": 1}),
+            raise_error=False,
+        )
+
+    path = _limit_file(jp_root_dir / "data", kind, 100)
+    for endpoint in ("metadata", "data"):
+        response = await fetch(endpoint, path)
+        assert response.code == 200
+        assert json.loads(response.body)["totalRows"] == 100
+
+    path = _limit_file(jp_root_dir / "data", kind, 101)
+    for endpoint in ("metadata", "data"):
+        response = await fetch(endpoint, path)
+        assert response.code == 400
+        assert "too large to preview" in json.loads(response.body)["error"]
+
+
+def test_parquet_text_is_counted_while_reading(tmp_path, monkeypatch):
+    """Text has no width in the footer, so it is counted batch by batch."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    path = tmp_path / "text.parquet"
+    pq.write_table(pa.table({"t": ["x" * 1000] * 1000}), path)
+    monkeypatch.setattr(readers, "MAX_PARQUET_BYTES", 500_000)
+    with pytest.raises(ValueError, match="too large to preview"):
+        readers.read_as_arrow_table(str(path))
+
+
+@pytest.mark.parametrize("kind", ["dictionary", "list"])
+def test_parquet_is_counted_as_it_is_served(tmp_path, monkeypatch, kind):
+    """A dictionary or a list takes far more memory as text than in the file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    if kind == "dictionary":
+        column = pa.array(["x" * 1000] * 100).dictionary_encode()
+    else:
+        column = pa.array([[True] * 100] * 100)
+    path = tmp_path / "nested.parquet"
+    pq.write_table(pa.table({"c": column}), path)
+
+    readers._cache_clear()
+    size = readers.read_as_arrow_table(str(path)).nbytes
+    assert size > 10 * column.nbytes
+
+    readers._cache_clear()
+    monkeypatch.setattr(readers, "MAX_PARQUET_BYTES", size - 1)
+    with pytest.raises(ValueError, match="too large to preview"):
+        readers.read_as_arrow_table(str(path))
+
+
+def test_short_xlsx_rows_are_counted_at_full_width(tmp_path, monkeypatch):
+    """Every row is filled up to the widest one, which takes the same memory."""
+    import openpyxl
+
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    path = tmp_path / "sparse.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append([f"c{i}" for i in range(20)])
+    for i in range(99):
+        book.active.append([i])
+    book.save(path)
+
+    monkeypatch.setattr(readers, "MAX_XLSX_CELLS", 20 * 100)
+    assert readers._read_excel(str(path)).num_rows == 99
+    monkeypatch.setattr(readers, "MAX_XLSX_CELLS", 20 * 100 - 1)
+    with pytest.raises(ValueError, match="too large to preview"):
+        readers._read_excel(str(path))
+
+
+def test_sqlite_rows_added_after_the_count_are_not_read(tmp_path, monkeypatch):
+    """The count and the read see the same rows, whatever another writer does."""
+    import sqlite3
+
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    path = tmp_path / "live.db"
+    writer = sqlite3.connect(path)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t (a INTEGER)")
+    writer.execute("INSERT INTO t VALUES (1)")
+    writer.commit()
+
+    def check_then_write(size, limit, unit):
+        writer.execute("INSERT INTO t VALUES (2)")
+        writer.commit()
+
+    monkeypatch.setattr(readers, "_check_size", check_then_write)
+    assert readers._read_sqlite(str(path)).num_rows == 1
+    assert readers._read_sqlite(str(path)).num_rows == 2
+    writer.close()
+
+
+@pytest.mark.parametrize("kind", ["xlsx", "sqlite"])
+async def test_too_large_first_sheet_still_lists_the_others(
+    jp_fetch, jp_root_dir, monkeypatch, kind
+):
+    """The tab bar needs the names to open a sheet that is small enough."""
+    import sqlite3
+
+    import openpyxl
+
+    import jupyterlab_tabular_data_viewer_extension.readers as readers
+
+    path = jp_root_dir / f"sheets.{kind}"
+    if kind == "xlsx":
+        book = openpyxl.Workbook()
+        book.active.title = "aaa"
+        for i in range(10):
+            book.active.append([i])
+        book.create_sheet("zzz").append(["a"])
+        book.save(path)
+    else:
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE aaa (a INTEGER)")
+            conn.executemany("INSERT INTO aaa VALUES (?)", [(i,) for i in range(10)])
+            conn.execute("CREATE TABLE zzz (a INTEGER)")
+        conn.close()
+    monkeypatch.setattr(readers, "MAX_XLSX_CELLS", 5)
+    monkeypatch.setattr(readers, "MAX_SQLITE_CELLS", 5)
+
+    codes = {}
+    for sheet in (None, "zzz"):
+        response = await jp_fetch(
+            "jupyterlab-tabular-data-viewer-extension",
+            "metadata",
+            method="POST",
+            body=json.dumps({"path": path.name, "sheet": sheet}),
+            raise_error=False,
+        )
+        codes[sheet] = response.code
+        assert json.loads(response.body)["sheets"] == ["aaa", "zzz"]
+    assert codes == {None: 400, "zzz": 200}

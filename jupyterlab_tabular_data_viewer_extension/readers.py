@@ -63,6 +63,24 @@ _MAGIC = [
 ]
 
 
+# The largest table that opens. Every handler works on the whole table in the
+# memory of the Jupyter server, so one that is too large takes the server, and
+# every kernel under it, down. The limits differ because the readers do: 1
+# million .xlsx cells take about 20 seconds, 5 million SQLite cells 580 MB.
+MAX_PARQUET_BYTES = 512 * 1024 * 1024
+MAX_SQLITE_CELLS = 5_000_000
+MAX_XLSX_CELLS = 1_000_000
+
+
+def _check_size(size, limit, unit):
+    """Raise ValueError, which the handlers answer as a 400, past the limit."""
+    if size > limit:
+        raise ValueError(
+            f"This table is too large to preview (more than {limit:,} {unit}). "
+            "Query it in a notebook instead."
+        )
+
+
 def sniff_file_type(file_path):
     """Identify by magic header, as file(1) does. None when unrecognised."""
     # Guard the open: a FIFO in the notebook tree would otherwise block the
@@ -375,7 +393,12 @@ def _read_excel(file_path, sheet=None):
             # a bare "A1" placeholder - silently truncated the sheet to it.
             # Pandas calls this for the same reason.
             worksheet.reset_dimensions()
-            rows = [row for row in worksheet.iter_rows(values_only=True)]
+            rows = []
+            cells = 0
+            for row in worksheet.iter_rows(values_only=True):
+                cells += len(row)
+                _check_size(cells, MAX_XLSX_CELLS, "cells")
+                rows.append(row)
         finally:
             book.close()
 
@@ -395,6 +418,8 @@ def _read_excel(file_path, sheet=None):
 
     header_row, data_rows = rows[0], rows[1:]
     width = max(len(header_row), max((len(row) for row in data_rows), default=0))
+    # Short rows are filled up to the widest one
+    _check_size(width * len(rows), MAX_XLSX_CELLS, "cells")
     names = _header_names(header_row, width)
 
     columns = {}
@@ -756,6 +781,8 @@ def _read_sqlite(file_path, table=None):
         raise ValueError(f"Table not found: {table}")
     ident = _quote_ident(table)
     with _sqlite_conn(file_path) as conn:
+        # One transaction, so the rows counted below are the rows read
+        conn.execute("BEGIN")
         # table_xinfo, not table_info: table_info omits generated columns, which
         # `SELECT *` returns, so building the select list from it silently
         # dropped them from the grid. xinfo's trailing `hidden` flag is 0 for an
@@ -773,6 +800,8 @@ def _read_sqlite(file_path, table=None):
         # position as the other readers number a blank header; a table cannot
         # repeat a name, so the suffix branch of `_header_names` never fires.
         names = _header_names(columns, len(columns))
+        (count,) = conn.execute(f"SELECT count(*) FROM {ident}").fetchone()
+        _check_size(count * len(columns), MAX_SQLITE_CELLS, "cells")
         # typeof() answers from the value's storage class without reading the
         # BLOB payload off its overflow pages, so every column is probed in one
         # pass here and the bytes are never materialised.
@@ -848,7 +877,9 @@ def _read_sqlite(file_path, table=None):
 # cure because a reopen produces the same key.
 # ---------------------------------------------------------------------------
 
-_CACHE_MAX_BYTES = 256 * 1024 * 1024
+# The same as the largest parquet table that opens. A table that does not fit the
+# cache is read again for every page.
+_CACHE_MAX_BYTES = MAX_PARQUET_BYTES
 
 # key -> arrow Table, in least-recently-used order
 _CACHE = OrderedDict()
@@ -958,6 +989,60 @@ def _served_type(arrow_type):
     return arrow_type
 
 
+def _read_parquet(file_path):
+    """Read a parquet file, stopping once it passes MAX_PARQUET_BYTES in memory.
+
+    The size of the file says little: 120 million repeated rows were 35 MB on
+    disk and 5.4 GB in memory.
+    """
+    with pq.ParquetFile(file_path) as parquet_file:
+        check_parquet_size(parquet_file)
+        schema = parquet_file.schema_arrow
+        for index, field in enumerate(schema):
+            served = _served_type(field.type)
+            if served != field.type:
+                schema = schema.set(index, pa.field(field.name, served))
+        batches = []
+        size = 0
+        for batch in parquet_file.iter_batches():
+            # Counted as served: a dictionary or a list is larger as text
+            columns = [_served_column(column) for column in batch.columns]
+            batch = pa.RecordBatch.from_arrays(columns, schema=schema)
+            size += batch.nbytes
+            _check_size(size, MAX_PARQUET_BYTES, "bytes in memory")
+            batches.append(batch)
+        return pa.Table.from_batches(batches, schema)
+
+
+def _served_column(column):
+    """A parquet column converted to the type `_served_type` gives for it."""
+    served = _served_type(column.type)
+    if served == column.type:
+        return column
+    if pa.types.is_nested(column.type):
+        # arrow has no cast from a nested type to string
+        return pa.array(
+            [None if v is None else _json_text(v) for v in column.to_pylist()],
+            pa.string(),
+        )
+    return column.cast(served)
+
+
+def check_parquet_size(parquet_file):
+    """Refuse a file whose fixed-width columns alone pass MAX_PARQUET_BYTES.
+
+    Read from the footer, so it answers before any data is decoded.
+    """
+    bits = 0
+    for field in parquet_file.schema_arrow:
+        try:
+            bits += _served_type(field.type).bit_width
+        except ValueError:
+            continue  # text and nested types have no fixed width
+    size = parquet_file.metadata.num_rows * bits // 8
+    _check_size(size, MAX_PARQUET_BYTES, "bytes in memory")
+
+
 def _read_uncached(file_path, sheet):
     """Dispatch to the per-format reader. See `read_as_arrow_table`.
 
@@ -973,22 +1058,7 @@ def _read_uncached(file_path, sheet):
     """
     ft = get_file_type(file_path)
     if ft == "parquet":
-        table = pq.read_table(file_path)
-        for index, field in enumerate(table.schema):
-            served = _served_type(field.type)
-            if served == field.type:
-                continue
-            column = table.column(index)
-            if pa.types.is_nested(field.type):
-                # arrow has no cast from a nested type to string
-                values = column.to_pylist()
-                column = pa.array(
-                    [None if v is None else _json_text(v) for v in values], pa.string()
-                )
-            else:
-                column = column.cast(served)
-            table = table.set_column(index, field.name, column)
-        return table
+        return _read_parquet(file_path)
     try:
         if ft == "excel":
             return _read_excel(file_path, sheet)

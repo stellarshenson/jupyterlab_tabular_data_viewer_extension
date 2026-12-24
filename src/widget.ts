@@ -507,13 +507,31 @@ export class TabularDataViewer extends Widget {
     }
 
     const sheet = this._activeSheet;
-    const response = await requestAPI<any>('metadata', {
-      method: 'POST',
-      body: JSON.stringify(body)
-    });
+    let response: any;
+    let failure: any = null;
+    try {
+      response = await requestAPI<any>('metadata', {
+        method: 'POST',
+        body: JSON.stringify(body)
+      });
+    } catch (error) {
+      failure = error;
+    }
     // The server answers requests out of arrival order: drop a late answer
     if (this._activeSheet !== sheet) {
       return;
+    }
+    if (failure) {
+      // One sheet that cannot be read must not hide the others
+      if (failure.data?.sheets?.length > 1) {
+        this._columns = [];
+        this._sheets = failure.data.sheets;
+        this._sourceType = failure.data.sourceType;
+        this._activeSheet ??= this._sheets[0];
+        this._renderSheetBar();
+        this._renderHeaders();
+      }
+      throw failure;
     }
 
     this._columns = response.columns;
@@ -1448,6 +1466,11 @@ export class TabularDataViewer extends Widget {
   private _showError(message: string): void {
     this._tbody.innerHTML = '';
     this._selectedRow = null; // Clear row selection on error
+    if (this._columns.length === 0) {
+      // Without columns the table is as wide as the row numbers: too narrow
+      this._colgroup.innerHTML = '';
+      this._table.style.width = '100%';
+    }
     const tr = document.createElement('tr');
     const td = document.createElement('td');
     td.colSpan = this._columns.length || 1;
