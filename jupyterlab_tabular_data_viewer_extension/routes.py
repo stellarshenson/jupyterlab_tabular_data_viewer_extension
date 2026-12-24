@@ -151,11 +151,28 @@ _JS_EXACT_INTEGER = 2**53
 INF = math.inf
 
 
+def _excel_cannot_hold(column):
+    """Whether a date or timestamp column has values an Excel cell cannot hold.
+
+    A cell has no time zone, and its dates start on 1900-01-01. A timestamp on
+    that day is written as a time alone, so timestamps start one day later.
+    """
+    first = datetime(1900, 1, 1)
+    if pa.types.is_timestamp(column.type):
+        if column.type.tz is not None:
+            return True
+        first = datetime(1900, 1, 2)
+    elif not pa.types.is_date(column.type):
+        return False
+    first = pa.scalar(first, pa.timestamp("s")).cast(column.type)
+    return bool(pc.any(pc.less(column, first)).as_py())
+
+
 def _exportable_table(table, output_format):
     """Replace the columns a writer cannot take with text, before `pl.from_arrow`.
 
-    Two shapes, each of which killed the export outright rather than degrading
-    it:
+    Three shapes. The first two killed the export outright rather than degrading
+    it, and so did a time zone:
 
     - decimal256. `pl.from_arrow` panics in Rust on it before any format
       branch, so every format died (DEF-EXPORT-8). Precision above 38 fits no
@@ -163,6 +180,8 @@ def _exportable_table(table, output_format):
     - duration, for csv and tsv. Polars' csv writer raises ComputeError on it
       where pandas wrote a representation (DEF-EXPORT-9); written as Python
       renders it - `1 day, 0:00:00`.
+    - a time zone or a date before 1900, for xlsx. xlsxwriter raises TypeError
+      on the first and writes the second one day early. The text is the grid's.
 
     A nested column never reaches here: the reader serves it as JSON text.
     Arrow-side on purpose: the cast has to land before polars sees the column.
@@ -175,6 +194,8 @@ def _exportable_table(table, output_format):
             column = pa.array(
                 [None if v is None else str(v) for v in values], pa.string()
             )
+        elif output_format == "excel" and _excel_cannot_hold(table.column(index)):
+            column = column_as_text(table.column(index))
         else:
             continue
         table = table.set_column(index, field.name, column)
