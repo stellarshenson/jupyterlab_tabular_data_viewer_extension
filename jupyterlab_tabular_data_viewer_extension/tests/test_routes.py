@@ -4785,3 +4785,33 @@ def test_requests_for_one_uncached_table_read_the_file_once(tmp_path, monkeypatc
 
     assert len(reads) == 1, "two requests each read the whole file"
     assert len(tables) == 2 and tables[0] is tables[1]
+
+
+async def test_long_decimal_survives_the_grid(jp_fetch, jp_root_dir):
+    """A decimal with more digits than a double holds reaches the grid intact.
+
+    It was sent as a float, so 12345678901234567.89 showed as
+    12345678901234568. A decimal a double can hold is still sent as a number.
+    """
+    from decimal import Decimal
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target_dir = jp_root_dir / "data"
+    target_dir.mkdir(exist_ok=True)
+    amounts = [Decimal("12345678901234567.89"), Decimal("-0.10"), None]
+    pq.write_table(
+        pa.table({"amount": pa.array(amounts, pa.decimal128(38, 2))}),
+        target_dir / "long_decimal.parquet",
+    )
+
+    response = await jp_fetch(
+        "jupyterlab-tabular-data-viewer-extension",
+        "data",
+        method="POST",
+        body=json.dumps({"path": "data/long_decimal.parquet", "offset": 0, "limit": 10}),
+    )
+
+    rows = json.loads(response.body)["data"]
+    assert [row["amount"] for row in rows] == ["12345678901234567.89", -0.1, None]

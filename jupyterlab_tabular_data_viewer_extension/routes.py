@@ -231,7 +231,10 @@ def convert_to_json_serializable(value):
         # arrow duration - an elapsed-time cell; str() renders '1 day, 2:03:04'
         return str(value)
     elif isinstance(value, Decimal):
-        return float(value)
+        number = float(value)
+        # As the wide integers above: a decimal with more digits than a double
+        # holds goes as text, or 12345678901234567.89 showed as ...568.
+        return number if Decimal(repr(number)) == value else str(value)
     elif isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     else:
