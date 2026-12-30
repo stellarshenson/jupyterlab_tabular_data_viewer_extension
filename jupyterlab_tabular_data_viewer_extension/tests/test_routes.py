@@ -4785,3 +4785,66 @@ def test_requests_for_one_uncached_table_read_the_file_once(tmp_path, monkeypatc
 
     assert len(reads) == 1, "two requests each read the whole file"
     assert len(tables) == 2 and tables[0] is tables[1]
+
+
+async def test_xlsx_export_writes_dates_excel_cannot_hold_as_text(jp_fetch, jp_root_dir):
+    """A time zone or a date before 1900 exports as the text the grid shows.
+
+    An Excel cell has no time zone, so xlsxwriter raised TypeError and the export
+    answered 500. Its dates start in 1900, and 1850-05-01 was written as
+    1850-04-30. Columns Excel can hold stay dates.
+    """
+    import io
+    from datetime import date, datetime, timedelta, timezone
+
+    import openpyxl
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target_dir = jp_root_dir / "data"
+    target_dir.mkdir(exist_ok=True)
+    plus_two = timezone(timedelta(hours=2))
+    pq.write_table(
+        pa.table(
+            {
+                "zoned": pa.array(
+                    [datetime(2024, 1, 1, 12, tzinfo=plus_two), None],
+                    pa.timestamp("us", "+02:00"),
+                ),
+                "born": pa.array([date(1850, 5, 1), date(1950, 5, 1)]),
+                "old_time": pa.array(
+                    [datetime(1899, 12, 30, 6), None], pa.timestamp("ms")
+                ),
+                "first_day": pa.array([date(1900, 1, 1), None]),
+                "first_time": pa.array(
+                    [datetime(1900, 1, 1, 12), None], pa.timestamp("us")
+                ),
+                "second_day_time": pa.array(
+                    [datetime(1900, 1, 2, 12), None], pa.timestamp("us")
+                ),
+                "plain_time": pa.array(
+                    [datetime(2024, 1, 1, 12), None], pa.timestamp("us")
+                ),
+            }
+        ),
+        target_dir / "dates.parquet",
+    )
+
+    response, _, _ = await _download(
+        jp_fetch, path="data/dates.parquet", format="xlsx"
+    )
+
+    assert response.code == 200
+    sheet = openpyxl.load_workbook(io.BytesIO(response.body)).active
+    assert list(sheet.iter_rows(min_row=2, values_only=True)) == [
+        (
+            "2024-01-01T12:00:00+02:00",
+            "1850-05-01",
+            "1899-12-30T06:00:00",
+            datetime(1900, 1, 1),
+            "1900-01-01T12:00:00",
+            datetime(1900, 1, 2, 12),
+            datetime(2024, 1, 1, 12),
+        ),
+        (None, "1950-05-01", None, None, None, None, None),
+    ]
