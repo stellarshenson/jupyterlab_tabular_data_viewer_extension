@@ -509,6 +509,18 @@ The column statistics dialog: overview tiles, statistics chosen by the column ty
   - test-tags: FUNCTIONAL, E2E
   - log: 2026-11-06T15:56:42Z @kj added
   - log: 2026-11-06T16:30:58Z @kj closed: closed: 75vh cap, statistics column scrolls only on overflow
+- [x] `ACC-STATS-80-SPINNER` **Spinner while the viewer waits for a calculation** - HIGH; the viewer shows its loading spinner whenever rows, a sort, a filter, column statistics or the filter dialog's unique values take longer than 150 ms, and removes it on the answer or the error
+  - evidence: galata: spinner shown while metadata, rows, sort, statistics and unique values wait, gone after the answer and after a 500; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - test: galata: delay each request by 1 s, assert the spinner is visible during the wait and gone after the answer and after a 500
+  - test-tags: FUNCTIONAL, E2E
+  - log: 2026-12-30T01:15:40Z @kj added
+  - log: 2026-12-30T06:07:04Z @kj closed
+- [x] `ACC-STATS-82-BOOL-BARS` **Boolean rows show share bars** - MEDIUM; in the statistics of a boolean column the rows True and False each show a horizontal bar between the label and the numbers, drawn like the bars of the unique values and filled to the share of non-null values written in the same row
+  - evidence: galata 'should render the boolean counts': fills 58.3% and 41.7% of tracks with equal edge and width; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - related: ACC-STATS-53-BOOLEAN - the block that gets the bars
+  - test: galata: open the statistics of a boolean column; each row has one bar whose fill width divided by its track width equals the written percentage within 1 point
+  - log: 2026-12-30T02:48:09Z @kj added
+  - log: 2026-12-30T06:07:04Z @kj closed
 
 ## Grid display `GRID`
 
@@ -549,3 +561,6 @@ Lint, packaging and the quality gates every release passes
   - log: 2026-11-06T17:27:42Z @kj added
   - log: 2026-11-06T18:07:55Z @kj closed: closed: optional ITranslator, one bundle passed to the viewer and the three dialogs
   - log: 2026-11-06T20:47:59Z @kj amended text "every user-facing string of the grid and the three dialogs goes through the JupyterLab translator when one is installed and reads the same English when none is" -> "LOW; the 27 user-facing strings the jupyter/no-untranslated-string rule flags in the grid and the three dialogs go through the JupyterLab translator when one is installed and read the same English when none is; strings the rule does not flag, such as the filter placeholders, are not translated yet"; reason: the earlier text claimed every user-facing string; the filter placeholders built by _getFilterPlaceholder are plain literals, found while fixing DEF-GRID-48
+- [ ] `ACC-BUILD-81-UPGRADE` **Extension upgraded with /upgrade-jupyterlab-extension** - HIGH; the extension is upgraded through every step of /upgrade-jupyterlab-extension to the newest JupyterLab extension template, the newest shared Makefile and the package versions that command prescribes; at filing it is on template v4.6.5 and Makefile 1.48, and the shared Makefile is 1.50
+  - test: compare _commit in .copier-answers.yml with the newest template tag and Makefile line 1 with the shared Makefile; jlpm up -R '**' moves nothing in the root and ui-tests; make test, lint:check, Galata and the CI test jobs pass
+  - log: 2026-12-30T01:33:36Z @kj added

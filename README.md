@@ -52,7 +52,7 @@ View and browse Parquet, Excel, CSV, TSV, and SQLite files directly in JupyterLa
 - Interactive column resizing - drag column borders to adjust width independently
 - Frozen index column - row numbers stay fixed when scrolling horizontally through wide datasets
 - Row selection - click anywhere on a row to highlight it with subtle color shading. Click again to deselect, or click another row to switch selection
-- Progressive loading - starts with 500 rows, automatically loads more as you scroll (your patience rewarded)
+- Progressive loading - starts with 500 rows, automatically loads more as you scroll (your patience rewarded). A spinner over the table and "Loading..." in the status bar show while rows, column statistics or filter values load
 - Datasource type indicator in the status bar - `SQLite`, `Parquet`, `Excel`, `CSV` or `TSV` prefixes the file statistics, so the format actually being read is never a guess
 - File statistics (column count, row count, file size) at a glance
 - Fixed status bar remains visible during horizontal scrolling (because it got tired of moving)
@@ -70,7 +70,7 @@ View and browse Parquet, Excel, CSV, TSV, and SQLite files directly in JupyterLa
 
 **Additional features:**
 
-- Column statistics modal - View comprehensive statistics including data type, row counts, null values, unique counts, and type-specific metrics (numeric: min/max/mean/median/std dev/outliers and a 12-bin histogram; string: most common value/length stats; date: earliest/latest dates and a span-based histogram). Includes scrollable list of unique values sorted by frequency with counts and percentages. Copy statistics as JSON with one click. Fully keyboard operable - the column header info icon is focusable, Enter or Space opens the dialog, Tab cycles inside it, and Escape closes it and returns focus to the icon. A binary column whose cells keep the `<BLOB size>` placeholder is reported as binary with a size block (min, quartiles, median, max, mean, standard deviation, total bytes and a size histogram) and no unique count
+- Column statistics modal - View comprehensive statistics including data type, row counts, null values, unique counts, and type-specific metrics (numeric: min/max/mean/median/std dev/outliers and a 12-bin histogram; string: most common value/length stats; date: earliest/latest dates and a span-based histogram; boolean: True and False counts with share bars). Includes scrollable list of unique values sorted by frequency with counts and percentages. Copy statistics as JSON with one click. Fully keyboard operable - the column header info icon is focusable, Enter or Space opens the dialog, Tab cycles inside it, and Escape closes it and returns focus to the icon. A binary column whose cells keep the `<BLOB size>` placeholder is reported as binary with a size block (min, quartiles, median, max, mean, standard deviation, total bytes and a size histogram) and no unique count
 - Export - **Export** link in the status bar (or right-click on the viewer) opens a format picker: original, Excel (.xlsx), CSV, Parquet (.parquet), or JSONL (.jsonl). Original is omitted for SQLite sources - a database cannot be written back out. Exports preserve active filters and sort order. Filename includes the slugified sheet name for multi-sheet Excel, the table name for SQLite, and a `_filtered` suffix when filters are applied
 - Right-click context menu on rows to copy data as JSON
 - Refresh view - Right-click on viewer and select "Refresh View" to reload data from file while preserving scroll position, filters, and sorting

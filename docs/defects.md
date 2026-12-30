@@ -87,6 +87,20 @@ how a file reaches the viewer - document model, content fetch, file type registr
   - root-cause: 2026-11-16T06:30:54Z @kj the change for DEF-LOAD-63-LOOP-BLOCK rewrote the comment on _CACHE_LOCK and missed this one
   - log: 2026-11-16T06:30:54Z @kj added
   - log: 2026-11-16T06:41:16Z @kj closed: fixed: parenthetical deleted
+- [x] `DEF-LOAD-72-STALE-ANSWER` **late metadata of a table the user has left clears or replaces the table now open** - MAJOR; click table B, then C before the metadata of B answers: when it fails, the rows of C are replaced by the load error of B; when it succeeds, C is cleared and loaded again from the top
+  - evidence: galata: late metadata answer or 500 of the table left keeps the 12 rows of customers; red in logs/spinner-r2-red.log; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - repro: sample_database.db: hold the metadata of orders in Galata, click orders, then customers, wait for 12 rows, answer orders with a 500: the rows of customers are gone
+  - test-tags: E2E
+  - root-cause: 2026-12-30T04:55:18Z @kj _loadMetadata in src/widget.ts drops only a late successful answer; _loadAll then requests rows anyway, and a late error reaches _showError without a sheet check
+  - log: 2026-12-30T04:55:18Z @kj added
+  - log: 2026-12-30T06:07:04Z @kj closed
+- [x] `DEF-LOAD-73-EARLY-ROWS` **switching away from a scrolled table requests rows before the metadata** - MINOR; scroll a table, then click another one: rows are requested before its metadata and, when they arrive first, show as blank rows under the old headers beside 'Showing 500 of 0 rows'
+  - evidence: galata: no data request before the metadata after leaving a scrolled table; red in logs/spinner-r2-red.log; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - repro: sample_database.db: open orders, scroll to the end, hold the metadata, click customers: a data request goes out before the metadata answer
+  - test-tags: E2E
+  - root-cause: 2026-12-30T04:55:19Z @kj _resetState in src/widget.ts leaves _hasMore true and _reloadPending set, so the scroll event of the emptied grid, or a pending reload, requests rows at once
+  - log: 2026-12-30T04:55:19Z @kj added
+  - log: 2026-12-30T06:07:04Z @kj closed
 
 ## SQLite reader `SQLITE`
 
@@ -370,6 +384,13 @@ sort, filter and statistics requests on an open table
   - root-cause: 2026-11-13T18:08:19Z @kj the page slice was written after the reorder, so the reorder ran on all rows; pa.array(range()) converts one Python int per row
   - log: 2026-11-13T18:08:19Z @kj added
   - log: 2026-11-13T18:18:23Z @kj closed
+- [x] `DEF-FILTER-70-TWIN-DIALOG` **two clicks on a filter button open two filter dialogs** - MEDIUM; a second click on a column's filter button before the unique values arrive sends a second request and stacks a second dialog on the first
+  - evidence: galata: two activations open one filter dialog and send one request, the last activated control wins; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - repro: delay unique-values by 1.5 s in Galata, click the same filter button twice: two dialogs
+  - test-tags: E2E
+  - root-cause: 2026-12-30T01:18:08Z @kj _openFilterModal in src/widget.ts has no pending guard; _showColumnStats has one (_statsPending)
+  - log: 2026-12-30T01:18:08Z @kj added
+  - log: 2026-12-30T06:07:04Z @kj closed
 
 ## Column statistics `STATS`
 
@@ -501,6 +522,23 @@ The column statistics dialog and its payload.
   - root-cause: 2026-11-07T14:11:12Z @kj the DEF-STATS-53-TILE-BREAK fix wrote the separator split with a lookbehind assertion
   - log: 2026-11-07T14:11:12Z @kj added
   - log: 2026-11-07T14:30:19Z @kj closed
+- [x] `DEF-STATS-69-SILENT-WAIT` **column statistics take up to 14 s with no sign of work** - MAJOR; a click on a column's statistics button shows nothing until the dialog opens; on a 3,842-row parquet file one column opened in 0.4 s, another in 14.2 s, and a second click is ignored
+  - evidence: galata spinner tests failed on 1.8.10 (logs/spinner-red.log) and pass now: spinner and Loading... on statistics, both requests sent together; full Galata 92 of 92 on 2026-12-30 (logs/spinner-final-1..4.log)
+  - related: ACC-STATS-80-SPINNER
+  - root-cause: 2026-12-30T02:37:03Z @kj _showColumnStats in src/widget.ts never shows the loading overlay, only _loadData does, and it requests column-stats and unique-values one after the other, so the two waits add up; why one request took 14 s is a separate defect
+  - root-cause: 2026-12-30T01:15:38Z @kj _showColumnStats in src/widget.ts never shows the loading overlay, only _loadData does, and it requests column-stats and unique-values one after the other, so the two waits add up; the wait itself is the server thread queued for a CPU core on a host at load 195 on 64 cores
+  - repro: delay the column-stats answer by 3 s in Galata, click the statistics button: no spinner and no status text until the dialog opens
+  - test-tags: E2E
+  - log: 2026-12-30T01:15:35Z @kj added
+  - log: 2026-12-30T01:15:38Z @kj measured: the statistics of the slow column take 0.9 ms of computation; in the live server a 2,217 ms request spent 1,781 ms in the CPU run queue and 411 ms on CPU, 0 major page faults
+  - log: 2026-12-30T01:15:39Z @kj ruled out: file size, histogram code, lazy import on first use, event loop block (other requests took 2-60 ms during most of the 14 s); the 14,113 ms request itself was not traced, the cause is inferred from later stalls
+  - log: 2026-12-30T06:07:03Z @kj closed
+- [-] `DEF-STATS-71-SLOW-ANSWER` **Column statistics answer after 14 s on a small file** - MAJOR; column-stats for one column of a 122 KB, 3,842-row parquet file took 14,113 ms on the live server on 2026-12-30 at 02:06; the user reports that this column is slow every time
+  - repro: not reproduced: 35 fresh servers answered in at most 188 ms in every click order, 17 later requests on the live server in at most 182 ms
+  - log: 2026-12-30T02:37:06Z @kj added
+  - log: 2026-12-30T02:47:01Z @kj user's own clicks on the live server at 03:46: three column-stats answers in 12, 10 and 7 ms, metadata 44 ms, data 105 ms; user: now it is ok; cause of the 14 s request still unknown, passive watcher keeps running
+  - log: 2026-12-30T03:51:54Z @kj second investigation: cause still unknown; on test servers a request body or Hub login check forced 14 s late gives the same log line while other requests stay fast; neither is shown for the live event; no extension change is shown to prevent it
+  - log: 2026-12-30T04:11:08Z @kj rejected: user decision: not reproducible; one request took 14 s, nine later ones from the user's browser took 7 to 74 ms; two investigations found no cause; reopen if it happens again
 
 ## Grid display `GRID`
 

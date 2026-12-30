@@ -1,0 +1,1 @@
+- 2026-12-30T06:07:46Z @kj defects.md 764b4344 sha256:baa22ef6a5926e0cf8c993ea13eb0b9a274a05fbf4d7c0084205ce5bdbc4421b: pm-tools amend keeps the old wording in the log; the name and column names of a private data file must not reach a public repository

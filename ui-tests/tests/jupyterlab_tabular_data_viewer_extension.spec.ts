@@ -6,9 +6,13 @@ import * as path from 'path';
 
 /**
  * Viewer inside the currently visible main area widget
+ *
+ * JupyterLab 4.7 hides a background tab by content-visibility, not by class.
  */
 const activeViewer = (page: any) =>
-  page.locator('.jp-MainAreaWidget:not(.lm-mod-hidden) .jp-TabularDataViewer');
+  page.locator(
+    '.jp-MainAreaWidget:not(.lm-mod-hidden):not([style*="content-visibility: hidden"]) .jp-TabularDataViewer'
+  );
 
 /**
  * Data rows currently rendered in the grid
@@ -153,6 +157,39 @@ const statsControl = (viewer: any, column: string) =>
   viewer
     .locator('.jp-TabularDataViewer-headerCell', { hasText: column })
     .locator('.jp-TabularDataViewer-infoIcon');
+
+/**
+ * The overlay that carries the loading spinner, the row count with its links
+ * in the status bar, and the "Loading..." text beside them
+ */
+const spinnerOverlay = (viewer: any) =>
+  viewer.locator('.jp-TabularDataViewer-loadingOverlay');
+const statusText = (viewer: any) =>
+  viewer.locator('.jp-TabularDataViewer-statusRight');
+const statusLoading = (viewer: any) =>
+  viewer.locator('.jp-TabularDataViewer-statusLoading');
+
+/**
+ * Hold every request to one endpoint until released, and count them.
+ *
+ * The regex allows for the cache-buster query ServerConnection appends.
+ */
+async function holdEndpoint(
+  page: any,
+  endpoint: string
+): Promise<{ count: () => number; release: () => void }> {
+  let requests = 0;
+  let release = () => {};
+  const held = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  await page.route(new RegExp(`/${endpoint}(?:\\?|$)`), async (route: any) => {
+    requests += 1;
+    await held;
+    await route.continue();
+  });
+  return { count: () => requests, release };
+}
 
 /**
  * Open the committed adaptive-types fixture and the statistics dialog for one
@@ -448,7 +485,7 @@ test.describe('Tabular Data Viewer Extension', () => {
       );
 
       // Close the tab to prepare for next file
-      await page.keyboard.press('Control+w');
+      await page.keyboard.press('Alt+w');
       await page.waitForTimeout(500);
     }
   });
@@ -530,12 +567,15 @@ test.describe('Tabular Data Viewer Extension', () => {
     await sheetTab(viewer, 'customers').click();
     await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
 
-    // The load of orders asks for the data again once its metadata is in
-    const reload = page.waitForResponse(/\/data(?:\?|$)/, {
+    const data = await holdEndpoint(page, 'data');
+    const answered = page.waitForResponse(/\/metadata(?:\?|$)/, {
       timeout: GRID_TIMEOUT
     });
     release();
-    await reload;
+    await answered;
+    // A request for rows would follow the late answer
+    await page.waitForTimeout(500);
+    expect(data.count()).toBe(0);
 
     // The late answer used to put the headers of orders over these rows
     expect(await columnNames(viewer)).toEqual([
@@ -548,6 +588,40 @@ test.describe('Tabular Data Viewer Extension', () => {
     ]);
     await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
     await expect(gridRows(viewer).first()).toContainText('Ada Lovelace');
+  });
+
+  test('should keep the rows of the table clicked last when the metadata of an earlier one fails late (spinner-r2)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'sample_database.db');
+    await expect(gridRows(viewer)).toHaveCount(4, { timeout: GRID_TIMEOUT });
+
+    let release = () => {};
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    await page.route(/\/metadata(?:\?|$)/, async route => {
+      if (route.request().postDataJSON()?.sheet !== 'orders') {
+        await route.continue();
+        return;
+      }
+      await held;
+      await route.fulfill({ status: 500, json: { error: 'refused by test' } });
+    });
+
+    await sheetTab(viewer, 'orders').click();
+    await sheetTab(viewer, 'customers').click();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+
+    const answered = page.waitForResponse(/\/metadata(?:\?|$)/, {
+      timeout: GRID_TIMEOUT
+    });
+    release();
+    await answered;
+    // The error row would replace the rows of customers
+    await page.waitForTimeout(500);
+    await expect(viewer.locator('.jp-TabularDataViewer-error')).toHaveCount(0);
+    await expect(gridRows(viewer)).toHaveCount(12);
   });
 
   test('should reset filters when switching tables', async ({ page }) => {
@@ -601,7 +675,7 @@ test.describe('Tabular Data Viewer Extension', () => {
       dbViewer.locator('.jp-TabularDataViewer-statusLeft')
     ).toContainText('SQLite • 4 columns • 4 rows');
 
-    await page.keyboard.press('Control+w');
+    await page.keyboard.press('Alt+w');
     await page.waitForTimeout(500);
 
     const parquetViewer = await openInViewer(page, 'sample_data.parquet');
@@ -1454,9 +1528,7 @@ test.describe('Tabular Data Viewer Extension', () => {
       .evaluate((el: HTMLElement) => {
         el.scrollTop = el.scrollHeight;
       });
-    await expect(
-      viewer.locator('.jp-TabularDataViewer-statusRight')
-    ).toHaveText('Loading...');
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
     await viewer
       .locator(
         '.jp-TabularDataViewer-headerCell[data-column-name="age"] .jp-TabularDataViewer-columnType'
@@ -2449,6 +2521,27 @@ test.describe('Tabular Data Viewer Extension', () => {
     await expect(panelValue(panel, 'false')).toHaveText(
       '5 (41.7% of non-null)'
     );
+
+    // Each row draws its share as a bar, and the two bars line up
+    const boxes = [];
+    for (const [key, share] of [
+      ['true', 58.3],
+      ['false', 41.7]
+    ] as [string, number][]) {
+      const track = panel.locator(
+        `[data-testid="stats-panel-row-${key}"] .jp-ColumnStatsModal-track`
+      );
+      await expect(track).toHaveCount(1);
+      const box = (await track.boundingBox())!;
+      const fill = (await track
+        .locator('.jp-ColumnStatsModal-fill')
+        .boundingBox())!;
+      expect(box.width).toBeGreaterThan(0);
+      expect(Math.abs((fill.width / box.width) * 100 - share)).toBeLessThan(1);
+      boxes.push(box);
+    }
+    expect(Math.abs(boxes[0].x - boxes[1].x)).toBeLessThan(1);
+    expect(Math.abs(boxes[0].width - boxes[1].width)).toBeLessThan(1);
   });
 
   test('should render the distribution for a decimal column', async ({
@@ -2864,6 +2957,417 @@ test.describe('Tabular Data Viewer Extension', () => {
     });
   });
 
+  test('should show the spinner while metadata loads on open and while a sort loads', async ({
+    page
+  }) => {
+    const metadata = await holdEndpoint(page, 'metadata');
+    await page
+      .locator('.jp-DirListing-content')
+      .getByText('adaptive_types.parquet', { exact: true })
+      .dblclick();
+    const viewer = activeViewer(page);
+    await expect(spinnerOverlay(viewer)).toBeVisible({ timeout: GRID_TIMEOUT });
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    metadata.release();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows');
+
+    const data = await holdEndpoint(page, 'data');
+    await viewer
+      .locator(
+        '.jp-TabularDataViewer-headerCell[data-column-name="price"] .jp-TabularDataViewer-columnType'
+      )
+      .click();
+    await expect(spinnerOverlay(viewer)).toBeVisible();
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    data.release();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows');
+  });
+
+  test('should keep the spinner until the statistics arrive, also past a sort that ends first', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const stats = await holdEndpoint(page, 'column-stats');
+    const unique = await holdEndpoint(page, 'unique-values');
+    await statsControl(viewer, 'price').click();
+    // Soft, so a missing spinner does not mask requests sent one by one
+    await expect.soft(spinnerOverlay(viewer)).toBeVisible();
+    await expect.soft(statusLoading(viewer)).toHaveText('Loading...');
+    await expect.poll(() => [stats.count(), unique.count()]).toEqual([1, 1]);
+
+    // The click clears the rows, so 12 of them mean the sort has finished
+    await viewer
+      .locator(
+        '.jp-TabularDataViewer-headerCell[data-column-name="price"] .jp-TabularDataViewer-columnType'
+      )
+      .click();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+    await expect(spinnerOverlay(viewer)).toBeVisible();
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+
+    stats.release();
+    unique.release();
+    await expect(page.locator('[data-testid="stats-dialog"]')).toBeVisible({
+      timeout: GRID_TIMEOUT
+    });
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows');
+  });
+
+  test('should show the spinner and open one filter dialog when activated twice while loading', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const unique = await holdEndpoint(page, 'unique-values');
+    const button = viewer.locator(
+      '.jp-TabularDataViewer-filterButton[data-column-name="price"]'
+    );
+    await button.click();
+    await button.click();
+    // Soft, so a missing spinner does not mask a second dialog
+    await expect.soft(spinnerOverlay(viewer)).toBeVisible();
+    await expect.soft(statusLoading(viewer)).toHaveText('Loading...');
+
+    unique.release();
+    const dialogs = page.locator('.jp-FilterModal');
+    await expect(dialogs.first()).toBeVisible({ timeout: GRID_TIMEOUT });
+    // A second dialog would open once its own request completed
+    await page.waitForTimeout(500);
+    await expect(dialogs).toHaveCount(1);
+    expect(unique.count()).toBe(1);
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows');
+  });
+
+  test('should hide the spinner after a failed statistics or filter request and allow another', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    let release = () => {};
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const fail = async (route: any) => {
+      await held;
+      await route.fulfill({ status: 500, json: { error: 'refused by test' } });
+    };
+    await page.route(/\/column-stats(?:\?|$)/, fail, { times: 1 });
+
+    await statsControl(viewer, 'price').click();
+    await expect(spinnerOverlay(viewer)).toBeVisible();
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    const alerted = page.waitForEvent('dialog', { timeout: GRID_TIMEOUT });
+    release();
+    const alert = await alerted;
+    expect(alert.message()).toContain('refused by test');
+    await alert.accept();
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows');
+
+    const dialog = await openStatsDialog(page, viewer, 'price');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+
+    // The filter dialog shares the pending guard; its failure is an error row
+    await page.route(/\/unique-values(?:\?|$)/, fail, { times: 1 });
+    const button = viewer.locator(
+      '.jp-TabularDataViewer-filterButton[data-column-name="price"]'
+    );
+    await button.click();
+    await expect(viewer.locator('.jp-TabularDataViewer-error')).toContainText(
+      'refused by test',
+      { timeout: GRID_TIMEOUT }
+    );
+    await expect(spinnerOverlay(viewer)).toBeHidden();
+    await button.click();
+    await expect(page.locator('.jp-FilterModal')).toBeVisible({
+      timeout: GRID_TIMEOUT
+    });
+  });
+
+  test('should open the filter dialog of the table switched to while the previous one waits (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'sample_database.db');
+    await sheetTab(viewer, 'orders').click();
+    await expect(gridRows(viewer)).toHaveCount(30, { timeout: GRID_TIMEOUT });
+
+    const unique = await holdEndpoint(page, 'unique-values');
+    const button = viewer.locator(
+      '.jp-TabularDataViewer-filterButton[data-column-name="customer_id"]'
+    );
+    await button.click();
+    await sheetTab(viewer, 'customers').click();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+    await button.click();
+
+    unique.release();
+    const dialogs = page.locator('.jp-FilterModal');
+    await expect(dialogs.first()).toBeVisible({ timeout: GRID_TIMEOUT });
+    // A second dialog would open once its own request completed
+    await page.waitForTimeout(500);
+    await expect(dialogs).toHaveCount(1);
+
+    await dialogs.locator('.jp-FilterModal-checkbox[data-value="1"]').check();
+    await dialogs.locator('.jp-FilterModal-okButton').click();
+    // The dialog of orders wrote into the input its table switch removed
+    await expect(
+      viewer.locator(
+        '.jp-TabularDataViewer-filterInput[data-column-name="customer_id"]'
+      )
+    ).toHaveValue('^(1)$');
+  });
+
+  test('should open only the filter dialog clicked while statistics load (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const stats = await holdEndpoint(page, 'column-stats');
+    await statsControl(viewer, 'price').click();
+    await viewer
+      .locator('.jp-TabularDataViewer-filterButton[data-column-name="id"]')
+      .click();
+
+    const answered = page.waitForResponse(/\/column-stats(?:\?|$)/, {
+      timeout: GRID_TIMEOUT
+    });
+    stats.release();
+    await answered;
+    // The statistics dialog would open once its request completed
+    await page.waitForTimeout(500);
+    await expect(page.locator('[data-testid="stats-dialog"]')).toHaveCount(0);
+    await expect(page.locator('.jp-FilterModal')).toHaveCount(1, {
+      timeout: GRID_TIMEOUT
+    });
+  });
+
+  test('should open no statistics dialog after the tab is closed (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const stats = await holdEndpoint(page, 'column-stats');
+    const unique = page.waitForResponse(/\/unique-values(?:\?|$)/, {
+      timeout: GRID_TIMEOUT
+    });
+    await statsControl(viewer, 'price').click();
+    await unique;
+    await page.activity.closePanel('adaptive_types.parquet');
+    await expect(viewer).toHaveCount(0);
+
+    const answered = page.waitForResponse(/\/column-stats(?:\?|$)/, {
+      timeout: GRID_TIMEOUT
+    });
+    stats.release();
+    await answered;
+    // The dialog would open once its request completed
+    await page.waitForTimeout(500);
+    await expect(page.locator('[data-testid="stats-dialog"]')).toHaveCount(0);
+  });
+
+  test('should keep the row count and Clear filters in place while statistics load (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const filterInput = viewer.locator(
+      '.jp-TabularDataViewer-filterInput[data-column-name="id"]'
+    );
+    await filterInput.fill('=1');
+    await filterInput.press('Enter');
+    const filtered = 'Showing 1 of 1 rows (1 filter active)';
+    await expect(statusText(viewer)).toContainText(filtered, {
+      timeout: GRID_TIMEOUT
+    });
+    await expect(statusLoading(viewer)).toHaveText('');
+    await expect(statusLoading(viewer)).toHaveAttribute('role', 'status');
+    const place = await statusText(viewer).boundingBox();
+
+    const stats = await holdEndpoint(page, 'column-stats');
+    await statsControl(viewer, 'price').click();
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    await expect(statusText(viewer)).toContainText(filtered);
+    expect(await statusText(viewer).boundingBox()).toEqual(place);
+
+    // The link works during the wait
+    await viewer.locator('.jp-TabularDataViewer-clearFilters').click();
+    await expect(statusText(viewer)).toContainText('Showing 12 of 12 rows', {
+      timeout: GRID_TIMEOUT
+    });
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+
+    stats.release();
+    await expect(page.locator('[data-testid="stats-dialog"]')).toBeVisible({
+      timeout: GRID_TIMEOUT
+    });
+    await expect(statusLoading(viewer)).toHaveText('');
+  });
+
+  test('should keep Export and Clear filters inside a panel 640 px wide (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const filterInput = viewer.locator(
+      '.jp-TabularDataViewer-filterInput[data-column-name="id"]'
+    );
+    await filterInput.fill('=1');
+    await filterInput.press('Enter');
+    const clearLink = viewer.locator('.jp-TabularDataViewer-clearFilters');
+    await expect(clearLink).toBeVisible({ timeout: GRID_TIMEOUT });
+
+    const width = async () => (await viewer.boundingBox())!.width;
+    const window = page.viewportSize()!;
+    await page.setViewportSize({
+      width: Math.round(window.width - (await width()) + 640),
+      height: window.height
+    });
+    await expect
+      .poll(async () => Math.abs((await width()) - 640))
+      .toBeLessThan(5);
+
+    const panel = (await viewer.boundingBox())!;
+    for (const link of [
+      viewer.locator('.jp-TabularDataViewer-exportLink'),
+      clearLink
+    ]) {
+      const box = (await link.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(panel.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(panel.x + panel.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(panel.y + panel.height);
+    }
+  });
+
+  test('should drop rows of the previous table that arrive after a switch (spinner-r1)', async ({
+    page
+  }) => {
+    const viewer = await openInViewer(page, 'sample_database.db');
+    const data = await holdEndpoint(page, 'data');
+    await sheetTab(viewer, 'orders').click();
+    await expect.poll(data.count, { timeout: GRID_TIMEOUT }).toBe(1);
+    // The metadata of customers asks for a reload once the rows of orders are in
+    await sheetTab(viewer, 'customers').click();
+    await expect(
+      viewer.locator('.jp-TabularDataViewer-statusLeft')
+    ).toContainText('12 rows', { timeout: GRID_TIMEOUT });
+    const metadata = await holdEndpoint(page, 'metadata');
+    await sheetTab(viewer, 'mixed_types').click();
+
+    const answered = page.waitForResponse(/\/data(?:\?|$)/, {
+      timeout: GRID_TIMEOUT
+    });
+    data.release();
+    await answered;
+    // The rows of orders would show once their request completed
+    await page.waitForTimeout(500);
+    expect(data.count()).toBe(1);
+    await expect(gridRows(viewer)).toHaveCount(0);
+    await expect(statusText(viewer)).toHaveText('');
+
+    metadata.release();
+    await expect(gridRows(viewer)).toHaveCount(6, { timeout: GRID_TIMEOUT });
+    await expect(statusText(viewer)).toContainText('Showing 6 of 6 rows');
+  });
+
+  test('should show no row count until the first rows of a table arrive (spinner-r1)', async ({
+    page
+  }) => {
+    const statusLeft = '.jp-TabularDataViewer-statusLeft';
+    const opened = await holdEndpoint(page, 'data');
+    await page
+      .locator('.jp-DirListing-content')
+      .getByText('sample_database.db', { exact: true })
+      .dblclick();
+    const viewer = activeViewer(page);
+    await expect(viewer.locator(statusLeft)).toContainText('4 rows', {
+      timeout: GRID_TIMEOUT
+    });
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    await expect(statusText(viewer)).toHaveText('');
+    opened.release();
+    await expect(statusText(viewer)).toContainText('Showing 4 of 4 rows', {
+      timeout: GRID_TIMEOUT
+    });
+
+    const switched = await holdEndpoint(page, 'data');
+    await sheetTab(viewer, 'orders').click();
+    await expect(viewer.locator(statusLeft)).toContainText('30 rows', {
+      timeout: GRID_TIMEOUT
+    });
+    await expect(statusLoading(viewer)).toHaveText('Loading...');
+    await expect(statusText(viewer)).toHaveText('');
+    switched.release();
+    await expect(statusText(viewer)).toContainText('Showing 30 of 30 rows', {
+      timeout: GRID_TIMEOUT
+    });
+
+    // Leaving a scrolled table fires a scroll event before the metadata is in
+    const scrolled = await viewer
+      .locator('.jp-TabularDataViewer-container')
+      .evaluate((el: HTMLElement) => {
+        el.scrollTop = el.scrollHeight;
+        return el.scrollTop;
+      });
+    expect(scrolled).toBeGreaterThan(0);
+    const metadata = await holdEndpoint(page, 'metadata');
+    const data = await holdEndpoint(page, 'data');
+    data.release();
+    await sheetTab(viewer, 'customers').click();
+    await page.waitForTimeout(500);
+    expect(data.count()).toBe(0);
+    await expect(statusText(viewer)).toHaveText('');
+    metadata.release();
+    await expect(gridRows(viewer)).toHaveCount(12, { timeout: GRID_TIMEOUT });
+    expect(data.count()).toBe(1);
+  });
+
+  test('should show no counts and no Export for a file that fails to open (spinner-r1)', async ({
+    page,
+    request,
+    tmpPath
+  }) => {
+    await page.route(/\/(?:metadata|data)(?:\?|$)/, async (route: any) => {
+      await route.fulfill({ status: 500, json: { error: 'refused by test' } });
+    });
+    const viewer = await openInViewer(page, 'adaptive_types.parquet');
+    const error = viewer.locator('.jp-TabularDataViewer-error');
+    const expectEmptyBar = async () => {
+      await expect(statusLoading(viewer)).toHaveText('');
+      await expect(statusText(viewer)).toHaveText('');
+      await expect(
+        viewer.locator('.jp-TabularDataViewer-statusLeft')
+      ).toHaveText('');
+    };
+    await expect(error).toContainText('Failed to load file');
+    await expectEmptyBar();
+
+    // Same bytes, new modification time: the context reports a file change
+    const contents = galata.newContentsHelper(request);
+    await contents.uploadFile(
+      path.join(DATA_DIR, 'adaptive_types.parquet'),
+      `${tmpPath}/adaptive_types.parquet`
+    );
+    await page.evaluate(() =>
+      (window as any).jupyterapp.commands.execute('docmanager:reload')
+    );
+    await expect(error).toContainText('Failed to refresh data', {
+      timeout: GRID_TIMEOUT
+    });
+    await expectEmptyBar();
+
+    await viewer.locator('.jp-TabularDataViewer-regexCheckbox').check();
+    await expect(error).toContainText('Failed to load data', {
+      timeout: GRID_TIMEOUT
+    });
+    await expectEmptyBar();
+  });
+
   test.describe('with maxUniqueValues set to 5', () => {
     test.use({
       mockSettings: {
@@ -2932,10 +3436,13 @@ test.describe('Tabular Data Viewer Extension', () => {
         .locator('.jp-TabularDataViewer-headerCell')
         .nth(1);
       await firstHeader.locator('.jp-TabularDataViewer-columnName').click();
+      // The click clears the rows, so 10 of them mean the sort has finished
+      await expect(gridRows(viewer)).toHaveCount(10, {
+        timeout: GRID_TIMEOUT
+      });
       await expect(
         viewer.locator('.jp-TabularDataViewer-statusRight')
       ).toContainText('Showing 10 of 1500 rows');
-      expect(await gridRows(viewer).count()).toBe(10);
     });
   });
 });

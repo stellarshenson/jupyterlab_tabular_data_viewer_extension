@@ -81,6 +81,7 @@ export class TabularDataViewer extends Widget {
   private _statusBar: HTMLDivElement;
   private _statusLeft: HTMLDivElement;
   private _statusRight: HTMLDivElement;
+  private _statusLoading: HTMLDivElement;
   private _caseInsensitiveCheckbox: HTMLInputElement;
   private _regexCheckbox: HTMLInputElement;
   private _setLastContextMenuRow: (row: any) => void;
@@ -95,7 +96,10 @@ export class TabularDataViewer extends Widget {
   private _sheetBar: HTMLDivElement;
   private _loadingOverlay: HTMLDivElement;
   private _loadingTimer: number | null = null;
-  private _statsPending = false;
+  // Requests in flight; the spinner and "Loading..." stay until it is 0
+  private _waits = 0;
+  // The control whose statistics or filter dialog is waiting for its data
+  private _dialogPending: HTMLElement | null = null;
   private _trans: TranslationBundle;
   // The open modal, so disposing the viewer disposes it too
   private _modal: Widget | null = null;
@@ -210,12 +214,19 @@ export class TabularDataViewer extends Widget {
 
     this._statusRight = document.createElement('div');
     this._statusRight.className = 'jp-TabularDataViewer-statusRight';
-    // The live region lives here, not on the spinner overlay: this is the
-    // element that actually gains text ("Loading...") when a fetch starts.
+    // Announces the new row count after a filter
     this._statusRight.setAttribute('role', 'status');
+
+    // A live region of its own beside the row count, not around it: each
+    // announces only its own text. Not on the spinner overlay: this is the
+    // element that actually gains text ("Loading...") when a fetch starts.
+    this._statusLoading = document.createElement('div');
+    this._statusLoading.className = 'jp-TabularDataViewer-statusLoading';
+    this._statusLoading.setAttribute('role', 'status');
 
     this._statusBar.appendChild(this._statusLeft);
     this._statusBar.appendChild(statusMiddle);
+    this._statusBar.appendChild(this._statusLoading);
     this._statusBar.appendChild(this._statusRight);
 
     // Sheet bar (only shown when multi-sheet Excel; sits above status bar)
@@ -352,11 +363,9 @@ export class TabularDataViewer extends Widget {
     const scrollLeft = this._tableContainer.scrollLeft;
 
     try {
-      // Reload metadata (in case file structure changed)
-      await this._loadMetadata();
-
-      // Reload data with current filters and sorting
-      await this._loadData(true);
+      // Reload metadata (in case file structure changed), then data with
+      // current filters and sorting
+      await this._loadAll();
 
       // Restore scroll position after a short delay to allow rendering
       setTimeout(() => {
@@ -407,11 +416,17 @@ export class TabularDataViewer extends Widget {
    */
   private async _initialize(): Promise<void> {
     try {
-      await this._loadMetadata();
-      await this._loadData(true);
+      await this._loadAll();
     } catch (error) {
       this._showError(`Failed to load file: ${error}`);
     }
+  }
+
+  /**
+   * Load metadata, then data, as one wait: the spinner does not blink between
+   */
+  private _loadAll(): Promise<void> {
+    return this._wait(this._loadMetadata());
   }
 
   /**
@@ -486,19 +501,24 @@ export class TabularDataViewer extends Widget {
     this._caseInsensitiveCheckbox.checked = false;
     this._regexCheckbox.checked = false;
     this._selectedRow = null;
+    this._dialogPending = null;
     this._currentOffset = 0;
     this._data = [];
-    this._hasMore = true;
+    // No rows may be requested before the metadata of the new sheet
+    this._hasMore = false;
+    this._reloadPending = false;
     this._totalRows = 0;
     this._unfilteredTotalRows = 0;
     this._columnWidths.clear();
     this._tbody.innerHTML = '';
+    this._statusLeft.textContent = '';
+    this._statusRight.textContent = '';
     this._tableContainer.scrollTop = 0;
     this._tableContainer.scrollLeft = 0;
   }
 
   /**
-   * Load file metadata (columns, types, row count, sheets)
+   * Load file metadata (columns, types, row count, sheets), then the rows
    */
   private async _loadMetadata(): Promise<void> {
     const body: Record<string, unknown> = { path: this._filePath };
@@ -507,14 +527,17 @@ export class TabularDataViewer extends Widget {
     }
 
     const sheet = this._activeSheet;
-    const response = await requestAPI<any>('metadata', {
+    const request = requestAPI<any>('metadata', {
       method: 'POST',
       body: JSON.stringify(body)
     });
-    // The server answers requests out of arrival order: drop a late answer
+    await request.catch(() => undefined);
+    // The server answers requests out of arrival order: drop a late answer or
+    // error, and request no rows for it
     if (this._activeSheet !== sheet) {
       return;
     }
+    const response = await request;
 
     this._columns = response.columns;
     this._totalRows = response.totalRows;
@@ -530,7 +553,8 @@ export class TabularDataViewer extends Widget {
 
     this._renderSheetBar();
     this._renderHeaders();
-    this._updateStatusBar();
+    this._updateStatusLeft();
+    await this._loadData(true);
   }
 
   /**
@@ -544,9 +568,8 @@ export class TabularDataViewer extends Widget {
     }
 
     this._loading = true;
-    this._updateStatusBar('Loading...');
-    this._showLoadingOverlay();
 
+    const sheet = this._activeSheet;
     try {
       if (reset) {
         this._currentOffset = 0;
@@ -568,10 +591,16 @@ export class TabularDataViewer extends Widget {
       if (this._activeSheet) {
         dataBody.sheet = this._activeSheet;
       }
-      const response = await requestAPI<any>('data', {
-        method: 'POST',
-        body: JSON.stringify(dataBody)
-      });
+      const response = await this._wait(
+        requestAPI<any>('data', {
+          method: 'POST',
+          body: JSON.stringify(dataBody)
+        })
+      );
+      // The sheet changed during the request: its rows and count are not ours
+      if (this._activeSheet !== sheet) {
+        return;
+      }
 
       this._data = this._data.concat(response.data);
       this._hasMore = response.hasMore;
@@ -582,19 +611,42 @@ export class TabularDataViewer extends Widget {
       }
 
       this._renderData(response.data);
-      this._updateStatusBar();
+      this._updateStatusRight();
     } catch (error) {
-      // Repaint the bar first: otherwise the right group stays on "Loading..."
-      // indefinitely next to a healthy-looking left group, and the Export link
-      // never comes back.
-      this._updateStatusBar();
+      if (this._activeSheet !== sheet) {
+        return;
+      }
+      // An empty left group means the file did not open: no count to show
+      if (this._statusLeft.textContent) {
+        this._updateStatusRight();
+      }
       this._showError(`Failed to load data: ${error}`);
     } finally {
       this._loading = false;
-      this._hideLoadingOverlay();
       if (this._reloadPending) {
         this._reloadPending = false;
         void this._loadData(true);
+      }
+    }
+  }
+
+  /**
+   * Show the spinner and "Loading..." until the request settles. Waits may
+   * overlap: the last one to end removes both.
+   */
+  private async _wait<T>(request: Promise<T>): Promise<T> {
+    this._waits += 1;
+    if (this._waits === 1) {
+      this._statusLoading.textContent = this._trans.__('Loading...');
+      this._showLoadingOverlay();
+    }
+    try {
+      return await request;
+    } finally {
+      this._waits -= 1;
+      if (this._waits === 0) {
+        this._hideLoadingOverlay();
+        this._statusLoading.textContent = '';
       }
     }
   }
@@ -604,9 +656,6 @@ export class TabularDataViewer extends Widget {
    * resolve before the timer fires don't flash the spinner.
    */
   private _showLoadingOverlay(): void {
-    if (this._loadingTimer !== null) {
-      return;
-    }
     this._loadingTimer = window.setTimeout(() => {
       this._loadingOverlay.style.display = 'flex';
       this._loadingTimer = null;
@@ -777,12 +826,12 @@ export class TabularDataViewer extends Widget {
       infoIcon.addEventListener('click', async (e: MouseEvent) => {
         e.preventDefault();
         e.stopPropagation(); // Prevent sort from triggering
-        await this._showColumnStats(col.name);
+        await this._showColumnStats(col.name, infoIcon);
       });
       infoIcon.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          void this._showColumnStats(col.name);
+          void this._showColumnStats(col.name, infoIcon);
         }
       });
       // The icon is transparent until the header is hovered; a focused control
@@ -1078,14 +1127,25 @@ export class TabularDataViewer extends Widget {
     filterInput: HTMLInputElement,
     filterButton: HTMLElement
   ): Promise<void> {
+    // A repeat on the same control while its request is in flight is ignored;
+    // another control replaces it, so only the latest one opens a dialog.
+    if (this._dialogPending === filterButton) {
+      return;
+    }
+    this._dialogPending = filterButton;
     try {
       // Fetch unique values for this column with the limit from settings
-      const uniqueValues = await fetchUniqueValues(
-        this._filePath,
-        columnName,
-        this._maxUniqueValues,
-        this._activeSheet
+      const uniqueValues = await this._wait(
+        fetchUniqueValues(
+          this._filePath,
+          columnName,
+          this._maxUniqueValues,
+          this._activeSheet
+        )
       );
+      if (this._dialogPending !== filterButton) {
+        return;
+      }
 
       // Get current filter values if any
       const currentFilter = this._filters[columnName];
@@ -1147,8 +1207,15 @@ export class TabularDataViewer extends Widget {
       this._modal = modal;
       modal.show();
     } catch (error) {
+      if (this._dialogPending !== filterButton) {
+        return;
+      }
       console.error('Failed to open filter modal:', error);
       this._showError(`Failed to load unique values: ${error}`);
+    } finally {
+      if (this._dialogPending === filterButton) {
+        this._dialogPending = null;
+      }
     }
   }
 
@@ -1292,36 +1359,45 @@ export class TabularDataViewer extends Widget {
   /**
    * Show column statistics modal
    */
-  private async _showColumnStats(columnName: string): Promise<void> {
-    // A second activation while the first request is in flight would stack a
-    // second dialog when both resolve.
-    if (this._statsPending) {
+  private async _showColumnStats(
+    columnName: string,
+    infoIcon: HTMLElement
+  ): Promise<void> {
+    // A repeat on the same control while its request is in flight is ignored;
+    // another control replaces it, so only the latest one opens a dialog.
+    if (this._dialogPending === infoIcon) {
       return;
     }
-    this._statsPending = true;
+    this._dialogPending = infoIcon;
     try {
-      // Show loading indicator (we could add a spinner here)
-      const stats = await fetchColumnStats(
-        this._filePath,
-        columnName,
-        this._activeSheet
+      const [stats, uniqueValues] = await this._wait(
+        Promise.all([
+          fetchColumnStats(this._filePath, columnName, this._activeSheet),
+          fetchUniqueValues(
+            this._filePath,
+            columnName,
+            this._maxUniqueValues,
+            this._activeSheet
+          )
+        ])
       );
-      // Fetch unique values with the limit from settings
-      const uniqueValues = await fetchUniqueValues(
-        this._filePath,
-        columnName,
-        this._maxUniqueValues,
-        this._activeSheet
-      );
+      if (this._dialogPending !== infoIcon) {
+        return;
+      }
       const modal = new ColumnStatsModal(this._trans, stats, uniqueValues);
       this._modal = modal;
       modal.show();
     } catch (error) {
+      if (this._dialogPending !== infoIcon) {
+        return;
+      }
       console.error('Failed to load column statistics:', error);
       // Could show an error message to user
       alert(`Failed to load statistics for column "${columnName}": ${error}`);
     } finally {
-      this._statsPending = false;
+      if (this._dialogPending === infoIcon) {
+        this._dialogPending = null;
+      }
     }
   }
 
@@ -1378,67 +1454,65 @@ export class TabularDataViewer extends Widget {
   }
 
   /**
-   * Update status bar
+   * Update the left side of the status bar: datasource type prefix + file
+   * stats (always show unfiltered total)
    */
-  private _updateStatusBar(message?: string): void {
-    if (message) {
-      // Leave the left group alone: it holds the datasource type and file
-      // stats, which do not change while loading. Clearing it made the whole
-      // bar strobe on every paginated fetch during a scroll.
-      this._statusRight.textContent = message;
-    } else {
-      // Left side: datasource type prefix + file stats (always show unfiltered total)
-      const numColumns = this._columns.length;
-      const fileSize = this._formatFileSize(this._fileSize);
-      const stats = `${numColumns} columns • ${this._unfilteredTotalRows} rows • ${fileSize}`;
+  private _updateStatusLeft(): void {
+    const numColumns = this._columns.length;
+    const fileSize = this._formatFileSize(this._fileSize);
+    const stats = `${numColumns} columns • ${this._unfilteredTotalRows} rows • ${fileSize}`;
 
-      this._statusLeft.textContent = '';
-      const label = SOURCE_LABELS[this._sourceType];
-      if (label) {
-        const typeSpan = document.createElement('span');
-        typeSpan.className = 'jp-TabularDataViewer-sourceType';
-        typeSpan.textContent = label;
-        this._statusLeft.appendChild(typeSpan);
-        this._statusLeft.appendChild(document.createTextNode(' • '));
-      }
-      this._statusLeft.appendChild(document.createTextNode(stats));
+    this._statusLeft.textContent = '';
+    const label = SOURCE_LABELS[this._sourceType];
+    if (label) {
+      const typeSpan = document.createElement('span');
+      typeSpan.className = 'jp-TabularDataViewer-sourceType';
+      typeSpan.textContent = label;
+      this._statusLeft.appendChild(typeSpan);
+      this._statusLeft.appendChild(document.createTextNode(' • '));
+    }
+    this._statusLeft.appendChild(document.createTextNode(stats));
+  }
 
-      // Right side: showing info and clear filters link
-      const filterCount = Object.keys(this._filters).length;
-      let rightText = `Showing ${this._data.length} of ${this._totalRows} rows`;
+  /**
+   * Update the right side of the status bar: showing info, export and clear
+   * filters links. Not called on metadata alone, which has no rows to count.
+   */
+  private _updateStatusRight(): void {
+    const filterCount = Object.keys(this._filters).length;
+    let rightText = `Showing ${this._data.length} of ${this._totalRows} rows`;
 
-      if (filterCount > 0) {
-        rightText += ` (${filterCount} filter${filterCount > 1 ? 's' : ''} active)`;
-      }
+    if (filterCount > 0) {
+      rightText += ` (${filterCount} filter${filterCount > 1 ? 's' : ''} active)`;
+    }
 
-      this._statusRight.innerHTML = rightText;
+    this._statusRight.innerHTML = rightText;
 
-      // Export link (always available; opens export popup)
-      const exportLink = document.createElement('a');
-      exportLink.href = '#';
-      exportLink.className = 'jp-TabularDataViewer-exportLink';
-      exportLink.textContent = this._trans.__('Export');
-      exportLink.title = this._trans.__('Export the current view');
-      exportLink.addEventListener('click', e => {
+    // Export link (always available; opens export popup)
+    const exportLink = document.createElement('a');
+    exportLink.href = '#';
+    exportLink.className = 'jp-TabularDataViewer-exportLink';
+    exportLink.textContent = this._trans.__('Export');
+    exportLink.title = this._trans.__('Export the current view');
+    exportLink.addEventListener('click', e => {
+      e.preventDefault();
+      this.showDownloadModal();
+    });
+    this._statusRight.appendChild(document.createTextNode(' • '));
+    this._statusRight.appendChild(exportLink);
+
+    if (filterCount > 0) {
+      const clearLink = document.createElement('a');
+      clearLink.href = '#';
+      clearLink.className = 'jp-TabularDataViewer-clearFilters';
+      clearLink.textContent = this._trans.__('Clear filters');
+      clearLink.addEventListener('click', e => {
         e.preventDefault();
-        this.showDownloadModal();
+        this._clearFilters();
       });
+
       this._statusRight.appendChild(document.createTextNode(' • '));
-      this._statusRight.appendChild(exportLink);
-
-      if (filterCount > 0) {
-        const clearLink = document.createElement('a');
-        clearLink.href = '#';
-        clearLink.className = 'jp-TabularDataViewer-clearFilters';
-        clearLink.textContent = this._trans.__('Clear filters');
-        clearLink.addEventListener('click', e => {
-          e.preventDefault();
-          this._clearFilters();
-        });
-
-        this._statusRight.appendChild(document.createTextNode(' • '));
-        this._statusRight.appendChild(clearLink);
-      }
+      this._statusRight.appendChild(clearLink);
     }
   }
 
@@ -1524,6 +1598,7 @@ export class TabularDataViewer extends Widget {
       this._menuObserver = null;
     }
 
+    this._dialogPending = null;
     this._modal?.dispose();
 
     // Clean up resize event listeners if still active

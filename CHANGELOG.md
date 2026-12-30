@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [Unreleased]
+
+### Added
+
+- Show the spinner and "Loading..." while column statistics or filter values load
+- Show a bar for the share of True and False in the statistics of a boolean column
+
+### Fixed
+
+- Keep the row count visible while "Loading..." shows beside it
+- Request the statistics and the unique values together, so the dialog opens sooner
+- Open one dialog, for the statistics or filter button clicked last
+- Ignore late answers and errors of a table the user has left
+- Request no rows of a newly opened table before its columns are known
+- Wrap the status bar in a narrow panel
+
 ## [1.8.10] - 2026-11-16
 
 ### Fixed

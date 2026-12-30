@@ -229,20 +229,18 @@ export class ColumnStatsModal extends Widget {
     } else if (type === 'boolean') {
       const total = stats.non_null_count;
       panel.appendChild(this._heading('Boolean'));
-      if (stats.true_count !== undefined && stats.true_count !== null) {
-        panel.appendChild(
-          this._row('true', 'True', this._countShare(stats.true_count, total))
-        );
-      }
-      if (stats.false_count !== undefined && stats.false_count !== null) {
-        panel.appendChild(
-          this._row(
-            'false',
-            'False',
-            this._countShare(stats.false_count, total)
-          )
-        );
-      }
+      const bars = document.createElement('div');
+      bars.className = 'jp-ColumnStatsModal-bars';
+      const add = (key: string, label: string, count?: number): void => {
+        if (count !== undefined && count !== null) {
+          const row = this._row(key, label, this._countShare(count, total));
+          row.insertBefore(this._bar((count / total) * 100), row.lastChild);
+          bars.appendChild(row);
+        }
+      };
+      add('true', 'True', stats.true_count);
+      add('false', 'False', stats.false_count);
+      panel.appendChild(bars);
     } else if (type === 'binary') {
       this._appendBinaryPanel(panel);
     } else if (
@@ -565,13 +563,6 @@ export class ColumnStatsModal extends Widget {
         name.className = 'jp-ColumnStatsModal-value';
         name.textContent = value === '' ? this._trans.__('(empty)') : value;
 
-        const track = document.createElement('span');
-        track.className = 'jp-ColumnStatsModal-track';
-        const fill = document.createElement('span');
-        fill.className = 'jp-ColumnStatsModal-fill';
-        fill.style.width = `${percentage}%`;
-        track.appendChild(fill);
-
         const countEl = document.createElement('span');
         countEl.className = 'jp-ColumnStatsModal-valueCount';
         countEl.textContent = this._formatNumber(count);
@@ -581,7 +572,7 @@ export class ColumnStatsModal extends Widget {
         percentageEl.textContent = `${percentage.toFixed(2)}%`;
 
         row.appendChild(name);
-        row.appendChild(track);
+        row.appendChild(this._bar(percentage));
         row.appendChild(countEl);
         row.appendChild(percentageEl);
         scroll.appendChild(row);
@@ -590,6 +581,19 @@ export class ColumnStatsModal extends Widget {
 
     valuesPane.appendChild(scroll);
     return valuesPane;
+  }
+
+  /**
+   * Horizontal bar filled to a percentage
+   */
+  private _bar(percentage: number): HTMLElement {
+    const track = document.createElement('span');
+    track.className = 'jp-ColumnStatsModal-track';
+    const fill = document.createElement('span');
+    fill.className = 'jp-ColumnStatsModal-fill';
+    fill.style.width = `${percentage}%`;
+    track.appendChild(fill);
+    return track;
   }
 
   /**

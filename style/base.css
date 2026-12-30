@@ -414,12 +414,13 @@
      the metrics and the Export link to roughly 1.6:1 contrast. */
   z-index: 60;
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
 }
 
 .jp-TabularDataViewer-statusLeft {
   flex-shrink: 0;
+  margin-right: auto;
   color: var(--jp-ui-font-color2);
 }
 
@@ -451,6 +452,14 @@
 .jp-TabularDataViewer-regexCheckbox {
   margin: 0 4px 0 0;
   cursor: pointer;
+}
+
+/* Keeps its width while empty, so nothing moves when the text comes and goes */
+.jp-TabularDataViewer-statusLoading {
+  flex-shrink: 0;
+  min-width: 9ch;
+  margin: 0 12px 0 auto;
+  text-align: right;
 }
 
 .jp-TabularDataViewer-statusRight {
@@ -579,8 +588,8 @@
   font-size: var(--jp-ui-font-size1);
 }
 
-/* One tint per data type: the chip, the histogram and value fills and the box
-   plot read this custom property. */
+/* One tint per data type: the chip, the histogram, value and boolean fills and
+   the box plot read this custom property. */
 .jp-ColumnStatsModal-content[data-tint='int'] {
   --columnstats-tint: #64b5f6;
 }
@@ -887,6 +896,21 @@
   gap: 10px;
   min-height: 24px;
   font-size: 12.5px;
+}
+
+/* The rows share these columns, so the bars line up whatever the text lengths;
+   only the bar column shrinks, never the numbers. */
+.jp-ColumnStatsModal-bars {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  column-gap: 10px;
+}
+
+.jp-ColumnStatsModal-bars > .jp-ColumnStatsModal-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
 }
 
 .jp-ColumnStatsModal-note {
