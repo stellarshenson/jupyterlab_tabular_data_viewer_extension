@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Show the spinner and "Loading..." while column statistics or filter values load
 - Show a bar for the share of True and False in the statistics of a boolean column
 
+### Changed
+
+- Require JupyterLab 4.7.0 or higher
+
 ### Fixed
 
 - Keep the row count visible while "Loading..." shows beside it

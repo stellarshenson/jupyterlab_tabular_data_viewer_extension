@@ -23,7 +23,7 @@ jobs:
         with:
           python_version: '3.13'
 
-      - uses: actions/create-github-app-token@v1
+      - uses: actions/create-github-app-token@v3
         id: app-token
         with:
           app-id: ${{ vars.APP_ID }}
